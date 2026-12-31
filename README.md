@@ -39,6 +39,20 @@ source .env && node index.js
 
 表單載入最多等待 60 秒。填寫或儲存確認失敗時，會關閉瀏覽器，等待 10 秒後重新登入，最多嘗試 3 次。重試沿用同一份摘要並覆寫欄位，不會重複產生摘要；填表成功後才執行寄信。連續失敗會讓程式以失敗狀態結束，不需要查看截圖。
 
+## 本機排程（週報系統需要公司 Google 登入）
+
+週報系統改成要用公司帳號（Gamania SSO）登入後，GitHub Actions 沒有登入狀態，排程改在本機跑：
+
+1. 設定檔放在 `~/.config/weekly-report/env`（格式同 `.env`，權限 600）。沒設 `GITHUB_TOKEN` 時用 `gh auth token`。
+2. 登入一次，保存到 `~/.local/share/weekly-report/browser`：`./run-local.sh login`（需要桌面畫面）。
+3. crontab：`30 9,11,14,16 * * 4 $HOME/coding/weekly-report/run-local.sh >> $HOME/.local/state/weekly-report/cron.log 2>&1`
+
+`run-local.sh` 每週只成功送出一次（記錄在 `~/.local/state/weekly-report/last-success`），其他時段是補跑。
+登入失效時程式會立刻失敗並寄失敗通知給自己（不 CC），重新執行步驟 2 即可。
+
+補跑時可用現成內容：`CONTENT_FILE=content.json`（`{"dateRange": "...", "contents": {"分類名": "內容"}}`），
+搭配 `SKIP_FORM=true` 只寄信、`SEND_EMAIL=false` 只填表。
+
 ## 環境變數
 
 ### 必要
@@ -62,6 +76,7 @@ source .env && node index.js
 | `DRY_RUN` | `false` | 設為 `true` 僅預覽不填寫 |
 | `HEADLESS` | `true` | 設為 `false` 顯示瀏覽器視窗 |
 | `USE_AI` | `true` | 設為 `false` 停用 AI 總結 |
+| `BROWSER_PROFILE` | — | 保存 Google 登入狀態的瀏覽器設定檔目錄（`npm run login` 建立） |
 
 ## CATEGORIES 格式
 

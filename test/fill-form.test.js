@@ -10,7 +10,7 @@ const fillFormSource = source.slice(
   source.indexOf('\n// === Email'),
 );
 
-function setup(fail = () => false) {
+function setup(fail = () => false, pageUrl = 'https://script.google.com/macros/s/x/exec') {
   const calls = [];
   let attempt = 0;
   const step = async (operation, ...args) => {
@@ -24,6 +24,7 @@ function setup(fail = () => false) {
     fill: value => step('fill', selector, value),
     selectOption: value => step('selectOption', selector, value),
     click: () => step('click', selector),
+    isVisible: async () => false,
   });
   const frame = { locator, getByRole: role => locator(role) };
   const fillForm = vm.runInNewContext(`(${fillFormSource})`, {
@@ -39,6 +40,8 @@ function setup(fail = () => false) {
       ],
     },
     console: { log() {}, error() {} },
+    LoginRequiredError: class LoginRequiredError extends Error {},
+    URL,
     delay: ms => step('delay', ms),
     chromium: {
       async launch() {
@@ -52,6 +55,7 @@ function setup(fail = () => false) {
               newPage: async () => ({
                 locator,
                 goto: (...args) => step('goto', ...args),
+                url: () => pageUrl,
                 waitForTimeout: ms => step('waitForTimeout', ms),
               }),
             };
@@ -101,4 +105,11 @@ test('stops after three failures, closes browsers, and propagates the error', as
   assert.equal(calls.filter(c => c.operation === 'close').length, 3);
   assert.equal(calls.filter(c => c.operation === 'delay').length, 2);
   assert.equal(calls.filter(c => c.operation === 'fill' && c.args[0].startsWith('#content-')).length, 0);
+});
+
+test('login redirect fails at once without retrying', async () => {
+  const { calls, run } = setup(undefined, 'https://accounts.google.com/v3/signin/identifier');
+  await assert.rejects(run, error => error.message.includes('Google 登入'));
+  assert.equal(calls.filter(c => c.operation === 'launch').length, 1);
+  assert.equal(calls.filter(c => c.operation === 'delay').length, 0);
 });

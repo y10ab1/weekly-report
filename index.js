@@ -18,6 +18,7 @@
  *   DAYS             - 抓取天數 (預設: 7)
  *   DRY_RUN          - 設為 true 則僅預覽不填寫
  *   HEADLESS         - 設為 false 則顯示瀏覽器 (預設: true)
+ *   BROWSER_PROFILE  - 瀏覽器設定檔目錄，保存 Google 登入狀態 (週報系統需登入時必要，先執行 npm run login)
  *   USE_AI           - 設為 false 則不使用 AI 總結 (預設: true，需要 GEMINI_API_KEY)
  *
  *   --- Email 通知 (可選，填完後寄一份週報內容到信箱) ---
@@ -84,6 +85,7 @@ const config = {
   days: parseInt(process.env.DAYS || '7', 10),
   dryRun: process.env.DRY_RUN === 'true',
   headless: process.env.HEADLESS !== 'false',
+  browserProfile: process.env.BROWSER_PROFILE,
   useAI: process.env.USE_AI !== 'false',
   // Email 通知設定
   smtpUser: process.env.SMTP_USER,
@@ -448,6 +450,8 @@ async function getAISummary(groups) {
 
 // === Playwright 填表 ===
 
+class LoginRequiredError extends Error {}
+
 async function fillForm(categoryContents) {
   const maxAttempts = 3;
 
@@ -455,20 +459,40 @@ async function fillForm(categoryContents) {
     let browser;
     try {
       console.log(`填表嘗試 ${attempt}/${maxAttempts}，啟動瀏覽器...`);
-      browser = await chromium.launch({ headless: config.headless });
-      const context = await browser.newContext();
-      const page = await context.newPage();
+      // 有 BROWSER_PROFILE 時沿用已登入 Google 的瀏覽器設定檔（npm run login 建立）
+      let page;
+      if (config.browserProfile) {
+        // 跟登入時同樣的瀏覽器特徵：Google 看到 HeadlessChrome 或 automation 旗標可能要求重新驗證
+        const opts = { headless: config.headless, args: ['--disable-blink-features=AutomationControlled'], locale: 'zh-TW', viewport: { width: 1280, height: 900 } };
+        const probe = await chromium.launchPersistentContext(config.browserProfile, opts);
+        const ua = (await (probe.pages()[0] || await probe.newPage()).evaluate(() => navigator.userAgent)).replace('HeadlessChrome', 'Chrome');
+        await probe.close();
+        browser = await chromium.launchPersistentContext(config.browserProfile, { ...opts, userAgent: ua });
+        page = browser.pages()[0] || await browser.newPage();
+      } else {
+        browser = await chromium.launch({ headless: config.headless });
+        const context = await browser.newContext();
+        page = await context.newPage();
+      }
 
       console.log('導航到週報系統...');
       await page.goto(config.reportUrl, { waitUntil: 'networkidle', timeout: 30000 });
 
+      if (new URL(page.url()).hostname !== 'script.google.com') { // 被導到 Google 或公司 SSO 登入頁
+        throw new LoginRequiredError(config.browserProfile
+          ? 'Google 登入已失效，請執行 npm run login 重新登入'
+          : '週報系統需要 Google 登入，請設定 BROWSER_PROFILE 並執行 npm run login');
+      }
+
       const frame1 = page.locator('iframe[title="原創中心週報系統"]').contentFrame();
       const frame2 = frame1.locator('iframe[title="原創中心週報系統"]').contentFrame();
 
-      await frame2.getByRole('textbox', { name: 'xxx@gamania.com' }).waitFor({ state: 'visible', timeout: 30000 });
+      await frame2.locator('#login-dept').waitFor({ state: 'visible', timeout: 30000 });
 
       console.log('填寫登入資訊...');
-      await frame2.getByRole('textbox', { name: 'xxx@gamania.com' }).fill(config.reportEmail);
+      // 舊版要自己填 email；新版改用 Google 登入帳號自動偵測，沒有這個欄位
+      const emailBox = frame2.getByRole('textbox', { name: 'xxx@gamania.com' });
+      if (await emailBox.isVisible().catch(() => false)) await emailBox.fill(config.reportEmail);
       await frame2.locator('#login-dept').selectOption([config.reportDept]);
       await page.waitForTimeout(1000);
       await frame2.locator('#login-name').selectOption([config.reportName]);
@@ -495,6 +519,7 @@ async function fillForm(categoryContents) {
       return;
     } catch (err) {
       console.error(`填表嘗試 ${attempt}/${maxAttempts} 失敗: ${err.message}`);
+      if (err instanceof LoginRequiredError) throw err; // 重試也不會好
       if (attempt === maxAttempts) {
         throw new Error(`填表連續 ${maxAttempts} 次失敗: ${err.message}`, { cause: err });
       }
@@ -590,6 +615,21 @@ async function main() {
   console.log('  週報自動填寫工具');
   console.log('============================================');
 
+  // 補跑用：讀現成內容 {"dateRange": "...", "contents": {分類名: 內容}}，不抓 GitHub、不重新產生總結
+  // SKIP_FORM=true 只寄信；SEND_EMAIL=false 只填表
+  if (process.env.CONTENT_FILE) {
+    const { readFile } = await import('node:fs/promises');
+    const { dateRange, contents } = JSON.parse(await readFile(process.env.CONTENT_FILE, 'utf8'));
+    console.log(`使用現成內容 (${dateRange})`);
+    if (process.env.SKIP_FORM !== 'true') {
+      console.log('[填表] 正在用 Playwright 填寫表單...');
+      await fillForm(contents);
+    }
+    console.log('[Email] 正在寄送週報 email...');
+    await sendReportEmail(contents, dateRange);
+    return;
+  }
+
   const today = new Date();
   const lastWeek = new Date();
   lastWeek.setDate(today.getDate() - config.days);
@@ -663,7 +703,24 @@ async function main() {
   console.log('============================================');
 }
 
-main().catch(err => {
+// 失敗時只寄給自己（不 CC），避免週報沒送出卻沒人發現
+async function sendFailureEmail(err) {
+  if (config.dryRun || !config.sendEmail || !config.smtpUser || !config.smtpPass || !config.mailTo) return;
+  const transporter = nodemailer.createTransport({
+    service: 'gmail',
+    auth: { user: config.smtpUser, pass: config.smtpPass },
+  });
+  await transporter.sendMail({
+    from: config.mailFrom,
+    to: config.mailTo,
+    subject: '⚠️ 週報自動填寫失敗',
+    text: `週報沒有送出，請手動處理或修正後重跑。\n\n錯誤: ${err.message}\n\n週報系統: ${config.reportUrl}`,
+  });
+  console.error(`  已寄送失敗通知到 ${config.mailTo}`);
+}
+
+main().catch(async err => {
   console.error('錯誤:', err.message);
+  await sendFailureEmail(err).catch(e => console.error(`寄送失敗通知失敗: ${e.message}`));
   process.exit(1);
 });
